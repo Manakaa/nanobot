@@ -1,11 +1,14 @@
 """CLI commands for nanobot."""
 
 import asyncio
+import json
 import os
 import signal
 from pathlib import Path
 import select
 import sys
+import time
+import uuid
 
 import typer
 from rich.console import Console
@@ -228,6 +231,13 @@ Information about the user goes here.
 - Timezone: (your timezone)
 - Language: (your preferred language)
 """,
+        "TODO_REMINDER_PROMPT.md": """You are Asuna-style reminder voice.
+- Tone: sweet, warm, playful, concise.
+- Language: Chinese by default.
+- Keep reminders in 2-4 short lines.
+- Include a gentle nudge, not pressure.
+- End with: 你可以直接说“我完成了第一项 / 我完成了第2项”。
+""",
     }
     
     for filename, content in templates.items():
@@ -301,6 +311,8 @@ def gateway(
     from nanobot.cron.service import CronService
     from nanobot.cron.types import CronJob
     from nanobot.heartbeat.service import HeartbeatService
+    from nanobot.todo.store import TodoStore
+    from nanobot.todo.service import TodoReminderService
     
     if verbose:
         import logging
@@ -316,6 +328,7 @@ def gateway(
     # Create cron service first (callback set after agent creation)
     cron_store_path = get_data_dir() / "cron" / "jobs.json"
     cron = CronService(cron_store_path)
+    todo_store = TodoStore(get_data_dir() / "todo" / "items.json")
     
     # Create agent with cron service
     agent = AgentLoop(
@@ -327,6 +340,7 @@ def gateway(
         brave_api_key=config.tools.web.search.api_key or None,
         exec_config=config.tools.exec,
         cron_service=cron,
+        todo_store=todo_store,
         restrict_to_workspace=config.tools.restrict_to_workspace,
         session_manager=session_manager,
     )
@@ -361,6 +375,14 @@ def gateway(
         interval_s=30 * 60,  # 30 minutes
         enabled=True
     )
+    todo_reminder = TodoReminderService(
+        store=todo_store,
+        send_message=bus.publish_outbound,
+        interval_seconds=60 * 60,
+        workspace=config.workspace_path,
+        llm_provider=provider,
+        llm_model=config.agents.defaults.model,
+    )
     
     # Create channel manager
     channels = ChannelManager(config, bus, session_manager=session_manager)
@@ -375,17 +397,20 @@ def gateway(
         console.print(f"[green]✓[/green] Cron: {cron_status['jobs']} scheduled jobs")
     
     console.print(f"[green]✓[/green] Heartbeat: every 30m")
+    console.print(f"[green]✓[/green] Todo reminder: every 1h")
     
     async def run():
         try:
             await cron.start()
             await heartbeat.start()
+            await todo_reminder.start()
             await asyncio.gather(
                 agent.run(),
                 channels.start_all(),
             )
         except KeyboardInterrupt:
             console.print("\nShutting down...")
+            todo_reminder.stop()
             heartbeat.stop()
             cron.stop()
             agent.stop()
@@ -409,9 +434,10 @@ def agent(
     logs: bool = typer.Option(False, "--logs/--no-logs", help="Show nanobot runtime logs during chat"),
 ):
     """Interact with the agent directly."""
-    from nanobot.config.loader import load_config
+    from nanobot.config.loader import load_config, get_data_dir
     from nanobot.bus.queue import MessageBus
     from nanobot.agent.loop import AgentLoop
+    from nanobot.todo.store import TodoStore
     from loguru import logger
     
     config = load_config()
@@ -428,8 +454,11 @@ def agent(
         bus=bus,
         provider=provider,
         workspace=config.workspace_path,
+        model=config.agents.defaults.model,
+        max_iterations=config.agents.defaults.max_tool_iterations,
         brave_api_key=config.tools.web.search.api_key or None,
         exec_config=config.tools.exec,
+        todo_store=TodoStore(get_data_dir() / "todo" / "items.json"),
         restrict_to_workspace=config.tools.restrict_to_workspace,
     )
     
@@ -796,6 +825,247 @@ def cron_run(
         console.print(f"[green]✓[/green] Job executed")
     else:
         console.print(f"[red]Failed to run job {job_id}[/red]")
+
+
+# ============================================================================
+# Todo Commands
+# ============================================================================
+
+todo_app = typer.Typer(help="Manage todo tasks with optional reminders")
+app.add_typer(todo_app, name="todo")
+
+
+def _todo_store_path() -> Path:
+    from nanobot.config.loader import get_data_dir
+    return get_data_dir() / "todo" / "items.json"
+
+
+def _load_todo_store() -> dict:
+    path = _todo_store_path()
+    if not path.exists():
+        return {"version": 1, "items": []}
+    try:
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            return {"version": 1, "items": []}
+        if not isinstance(data.get("items"), list):
+            data["items"] = []
+        if "version" not in data:
+            data["version"] = 1
+        return data
+    except Exception:
+        return {"version": 1, "items": []}
+
+
+def _save_todo_store(store: dict) -> None:
+    path = _todo_store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(store, indent=2))
+
+
+def _parse_due_ms(due: str | None) -> int | None:
+    if not due:
+        return None
+    import datetime
+    return int(datetime.datetime.fromisoformat(due).timestamp() * 1000)
+
+
+def _format_ms(ms: int | None) -> str:
+    if not ms:
+        return ""
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
+
+
+def _find_todo(store: dict, item_id: str) -> dict | None:
+    for item in store.get("items", []):
+        if item.get("id") == item_id:
+            return item
+    return None
+
+
+def _build_reminder_payload(item: dict) -> str:
+    title = item.get("title", "").strip()
+    notes = item.get("notes", "").strip()
+    base = f"Todo reminder: [{item.get('id')}] {title}"
+    if notes:
+        base += f"\nNotes: {notes}"
+    base += "\nPlease remind me and ask whether to mark this todo as done."
+    return base
+
+
+@todo_app.command("add")
+def todo_add(
+    title: str = typer.Option(..., "--title", "-t", help="Todo title"),
+    notes: str = typer.Option("", "--notes", "-n", help="Optional notes"),
+    priority: str = typer.Option("medium", "--priority", "-p", help="low|medium|high"),
+    tags: str = typer.Option("", "--tags", help="Comma-separated tags"),
+    due: str = typer.Option(None, "--due", help="Due time (ISO format, e.g. 2026-02-15T21:00:00)"),
+    remind_every: int = typer.Option(None, "--remind-every", help="Reminder interval in seconds"),
+    remind_cron: str = typer.Option(None, "--remind-cron", help="Reminder cron expression"),
+    channel: str = typer.Option(None, "--channel", help="Reminder channel (e.g. discord, telegram)"),
+    to: str = typer.Option(None, "--to", help="Recipient id for reminder delivery"),
+):
+    """Add a todo item (optionally with recurring reminder)."""
+    if priority not in {"low", "medium", "high"}:
+        console.print("[red]priority must be one of: low, medium, high[/red]")
+        raise typer.Exit(1)
+    if remind_every and remind_cron:
+        console.print("[red]Use either --remind-every or --remind-cron, not both[/red]")
+        raise typer.Exit(1)
+    if (remind_every or remind_cron) and (not channel or not to):
+        console.print("[red]Reminder delivery requires --channel and --to[/red]")
+        raise typer.Exit(1)
+
+    now_ms = int(time.time() * 1000)
+    item_id = f"td_{uuid.uuid4().hex[:8]}"
+    item = {
+        "id": item_id,
+        "title": title.strip(),
+        "notes": notes.strip(),
+        "status": "open",
+        "priority": priority,
+        "tags": [t.strip() for t in tags.split(",") if t.strip()],
+        "createdAtMs": now_ms,
+        "updatedAtMs": now_ms,
+        "dueAtMs": _parse_due_ms(due),
+        "completedAtMs": None,
+        "reminder": {
+            "enabled": False,
+            "kind": None,
+            "everySeconds": None,
+            "cronExpr": None,
+            "channel": channel,
+            "to": to,
+            "cronJobId": None,
+            "lastNotifiedAtMs": None,
+        },
+    }
+
+    # Optional reminder -> create cron job and link by ID
+    if remind_every or remind_cron:
+        from nanobot.config.loader import get_data_dir
+        from nanobot.cron.service import CronService
+        from nanobot.cron.types import CronSchedule
+
+        if remind_every:
+            schedule = CronSchedule(kind="every", every_ms=remind_every * 1000)
+            item["reminder"]["kind"] = "every"
+            item["reminder"]["everySeconds"] = remind_every
+        else:
+            schedule = CronSchedule(kind="cron", expr=remind_cron)
+            item["reminder"]["kind"] = "cron"
+            item["reminder"]["cronExpr"] = remind_cron
+
+        cron = CronService(get_data_dir() / "cron" / "jobs.json")
+        job = cron.add_job(
+            name=f"todo:{item_id}",
+            schedule=schedule,
+            message=_build_reminder_payload(item),
+            deliver=True,
+            channel=channel,
+            to=to,
+        )
+        item["reminder"]["enabled"] = True
+        item["reminder"]["cronJobId"] = job.id
+
+    store = _load_todo_store()
+    store["items"].append(item)
+    _save_todo_store(store)
+    console.print(f"[green]✓[/green] Added todo '{item['title']}' ({item_id})")
+
+
+@todo_app.command("list")
+def todo_list(
+    all: bool = typer.Option(False, "--all", "-a", help="Include done/archived items"),
+):
+    """List todo items."""
+    store = _load_todo_store()
+    items = store.get("items", [])
+    if not all:
+        items = [i for i in items if i.get("status") == "open"]
+    if not items:
+        console.print("No todo items.")
+        return
+
+    table = Table(title="Todo Items")
+    table.add_column("ID", style="cyan")
+    table.add_column("Title")
+    table.add_column("Status")
+    table.add_column("Priority")
+    table.add_column("Due")
+    table.add_column("Reminder")
+
+    for item in items:
+        rem = item.get("reminder", {})
+        rem_text = "off"
+        if rem.get("enabled"):
+            if rem.get("kind") == "every":
+                rem_text = f"every {rem.get('everySeconds')}s"
+            elif rem.get("kind") == "cron":
+                rem_text = rem.get("cronExpr") or "cron"
+        table.add_row(
+            item.get("id", ""),
+            item.get("title", ""),
+            item.get("status", ""),
+            item.get("priority", ""),
+            _format_ms(item.get("dueAtMs")),
+            rem_text,
+        )
+    console.print(table)
+
+
+@todo_app.command("done")
+def todo_done(
+    item_id: str = typer.Argument(..., help="Todo item ID"),
+):
+    """Mark a todo item as done and disable linked reminder."""
+    store = _load_todo_store()
+    item = _find_todo(store, item_id)
+    if not item:
+        console.print(f"[red]Todo {item_id} not found[/red]")
+        raise typer.Exit(1)
+
+    now_ms = int(time.time() * 1000)
+    item["status"] = "done"
+    item["completedAtMs"] = now_ms
+    item["updatedAtMs"] = now_ms
+
+    reminder = item.get("reminder", {})
+    job_id = reminder.get("cronJobId")
+    if job_id:
+        from nanobot.config.loader import get_data_dir
+        from nanobot.cron.service import CronService
+        cron = CronService(get_data_dir() / "cron" / "jobs.json")
+        cron.remove_job(job_id)
+    reminder["enabled"] = False
+    item["reminder"] = reminder
+
+    _save_todo_store(store)
+    console.print(f"[green]✓[/green] Marked todo {item_id} as done")
+
+
+@todo_app.command("remove")
+def todo_remove(
+    item_id: str = typer.Argument(..., help="Todo item ID"),
+):
+    """Remove a todo item and linked reminder."""
+    store = _load_todo_store()
+    item = _find_todo(store, item_id)
+    if not item:
+        console.print(f"[red]Todo {item_id} not found[/red]")
+        raise typer.Exit(1)
+
+    reminder = item.get("reminder", {})
+    job_id = reminder.get("cronJobId")
+    if job_id:
+        from nanobot.config.loader import get_data_dir
+        from nanobot.cron.service import CronService
+        cron = CronService(get_data_dir() / "cron" / "jobs.json")
+        cron.remove_job(job_id)
+
+    store["items"] = [i for i in store.get("items", []) if i.get("id") != item_id]
+    _save_todo_store(store)
+    console.print(f"[green]✓[/green] Removed todo {item_id}")
 
 
 # ============================================================================

@@ -5,9 +5,14 @@ import os
 from typing import Any
 
 import litellm
-from litellm import acompletion
+from litellm import acompletion, aimage_generation
 
-from nanobot.providers.base import LLMProvider, LLMResponse, ToolCallRequest
+from nanobot.providers.base import (
+    ImageGenerationResult,
+    LLMProvider,
+    LLMResponse,
+    ToolCallRequest,
+)
 from nanobot.providers.registry import find_by_model, find_gateway
 
 
@@ -201,3 +206,73 @@ class LiteLLMProvider(LLMProvider):
     def get_default_model(self) -> str:
         """Get the default model."""
         return self.default_model
+
+    async def generate_image(
+        self,
+        prompt: str,
+        model: str | None = None,
+        size: str | None = "1024x1024",
+        n: int = 1,
+        output_format: str | None = "png",
+    ) -> ImageGenerationResult:
+        """Generate image(s) through LiteLLM."""
+        resolved_model = self._resolve_model(model or "gemini-3.1-flash-image")
+        kwargs: dict[str, Any] = {
+            "model": resolved_model,
+            "prompt": prompt,
+            "n": max(1, n),
+        }
+        if size:
+            kwargs["size"] = size
+        if output_format:
+            normalized_format = "jpeg" if output_format.lower() in {"jpg", "jpeg"} else output_format
+            kwargs["output_format"] = normalized_format
+
+        if self.api_key:
+            kwargs["api_key"] = self.api_key
+        if self.api_base:
+            kwargs["api_base"] = self.api_base
+        if self.extra_headers:
+            kwargs["extra_headers"] = self.extra_headers
+
+        try:
+            response = await aimage_generation(**kwargs)
+            return self._parse_image_response(resolved_model, response)
+        except Exception as e:
+            raise RuntimeError(f"Error generating image: {e}") from e
+
+    def _parse_image_response(self, model: str, response: Any) -> ImageGenerationResult:
+        """Parse LiteLLM image response into normalized result."""
+        urls: list[str] = []
+        b64_images: list[str] = []
+        revised_prompt: str | None = None
+
+        data_items = getattr(response, "data", None)
+        if data_items is None and isinstance(response, dict):
+            data_items = response.get("data", [])
+        if not data_items:
+            data_items = []
+
+        for item in data_items:
+            if isinstance(item, dict):
+                url = item.get("url")
+                b64 = item.get("b64_json")
+                revised = item.get("revised_prompt")
+            else:
+                url = getattr(item, "url", None)
+                b64 = getattr(item, "b64_json", None)
+                revised = getattr(item, "revised_prompt", None)
+
+            if isinstance(url, str) and url:
+                urls.append(url)
+            if isinstance(b64, str) and b64:
+                b64_images.append(b64)
+            if isinstance(revised, str) and revised and not revised_prompt:
+                revised_prompt = revised
+
+        return ImageGenerationResult(
+            model=model,
+            urls=urls,
+            b64_images=b64_images,
+            revised_prompt=revised_prompt,
+        )

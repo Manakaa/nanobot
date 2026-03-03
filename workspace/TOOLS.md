@@ -63,6 +63,24 @@ web_fetch(url: str, extractMode: str = "markdown", maxChars: int = 50000) -> str
 - Supports markdown or plain text extraction
 - Output is truncated at 50,000 characters by default
 
+## Image Generation
+
+### generate_image
+Generate images from text prompts (default model: `gemini-3.1-flash-image`).
+```
+generate_image(
+  prompt: str,
+  size: str = "1024x1024",
+  n: int = 1,
+  format: str = "png",  # png or jpg
+  model: str = "gemini-3.1-flash-image"
+) -> str
+```
+
+**Notes:**
+- Generated images are saved to `workspace/media/generated/`
+- Use `format="jpg"` if JPEG output is preferred
+
 ## Communication
 
 ### message

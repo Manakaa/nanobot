@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,8 @@ from nanobot.agent.tools.web import WebSearchTool, WebFetchTool
 from nanobot.agent.tools.message import MessageTool
 from nanobot.agent.tools.spawn import SpawnTool
 from nanobot.agent.tools.cron import CronTool
+from nanobot.agent.tools.todo import TodoTool
+from nanobot.agent.tools.image import ImageGenerationTool
 from nanobot.agent.subagent import SubagentManager
 from nanobot.session.manager import SessionManager
 
@@ -44,11 +47,13 @@ class AgentLoop:
         brave_api_key: str | None = None,
         exec_config: "ExecToolConfig | None" = None,
         cron_service: "CronService | None" = None,
+        todo_store: "TodoStore | None" = None,
         restrict_to_workspace: bool = False,
         session_manager: SessionManager | None = None,
     ):
         from nanobot.config.schema import ExecToolConfig
         from nanobot.cron.service import CronService
+        from nanobot.todo.store import TodoStore
         self.bus = bus
         self.provider = provider
         self.workspace = workspace
@@ -57,6 +62,7 @@ class AgentLoop:
         self.brave_api_key = brave_api_key
         self.exec_config = exec_config or ExecToolConfig()
         self.cron_service = cron_service
+        self.todo_store = todo_store
         self.restrict_to_workspace = restrict_to_workspace
         
         self.context = ContextBuilder(workspace)
@@ -94,6 +100,12 @@ class AgentLoop:
         # Web tools
         self.tools.register(WebSearchTool(api_key=self.brave_api_key))
         self.tools.register(WebFetchTool())
+
+        # Image generation tool
+        self.tools.register(ImageGenerationTool(
+            provider=self.provider,
+            workspace=self.workspace,
+        ))
         
         # Message tool
         message_tool = MessageTool(send_callback=self.bus.publish_outbound)
@@ -106,6 +118,10 @@ class AgentLoop:
         # Cron tool (for scheduling)
         if self.cron_service:
             self.tools.register(CronTool(self.cron_service))
+
+        # Todo tool
+        if self.todo_store:
+            self.tools.register(TodoTool(self.todo_store))
     
     async def run(self) -> None:
         """Run the agent loop, processing messages from the bus."""
@@ -174,6 +190,15 @@ class AgentLoop:
         cron_tool = self.tools.get("cron")
         if isinstance(cron_tool, CronTool):
             cron_tool.set_context(msg.channel, msg.chat_id)
+
+        todo_tool = self.tools.get("todo")
+        if isinstance(todo_tool, TodoTool):
+            todo_tool.set_context(msg.channel, msg.chat_id)
+
+        # Fast-path todo completion commands to avoid unnecessary LLM calls/cost.
+        direct = await self._try_fast_todo_command(msg, todo_tool if isinstance(todo_tool, TodoTool) else None)
+        if direct is not None:
+            return direct
         
         # Build initial messages (use get_history for LLM-formatted messages)
         messages = self.context.build_messages(
@@ -248,6 +273,53 @@ class AgentLoop:
             content=final_content,
             metadata=msg.metadata or {},  # Pass through for channel-specific needs (e.g. Slack thread_ts)
         )
+
+    async def _try_fast_todo_command(
+        self,
+        msg: InboundMessage,
+        todo_tool: TodoTool | None,
+    ) -> OutboundMessage | None:
+        """Handle simple todo commands directly, skipping LLM roundtrip."""
+        if todo_tool is None:
+            return None
+        text = (msg.content or "").strip()
+        if not text:
+            return None
+
+        # Examples:
+        # - 我完成了第一项 / 我完成了第2项
+        # - 完成第一项 / 完成第3项
+        # - done 1
+        if not self._looks_like_done_command(text):
+            return None
+
+        result = await todo_tool.execute(action="done", done_text=text)
+        if result.startswith("Error:"):
+            return None
+
+        session = self.sessions.get_or_create(msg.session_key)
+        session.add_message("user", msg.content)
+        session.add_message("assistant", result)
+        self.sessions.save(session)
+        return OutboundMessage(
+            channel=msg.channel,
+            chat_id=msg.chat_id,
+            content=result,
+            metadata=msg.metadata or {},
+        )
+
+    def _looks_like_done_command(self, text: str) -> bool:
+        """Heuristic detector for natural-language completion commands."""
+        low = text.lower()
+        if re.search(r"^done\s+\d+$", low):
+            return True
+        if "完成" not in text:
+            return False
+        if re.search(r"第\s*[一二三四五六七八九十\d]+\s*项", text):
+            return True
+        if re.search(r"\b\d+\b", text):
+            return True
+        return False
     
     async def _process_system_message(self, msg: InboundMessage) -> OutboundMessage | None:
         """
@@ -284,6 +356,10 @@ class AgentLoop:
         cron_tool = self.tools.get("cron")
         if isinstance(cron_tool, CronTool):
             cron_tool.set_context(origin_channel, origin_chat_id)
+
+        todo_tool = self.tools.get("todo")
+        if isinstance(todo_tool, TodoTool):
+            todo_tool.set_context(origin_channel, origin_chat_id)
         
         # Build messages with the announce content
         messages = self.context.build_messages(

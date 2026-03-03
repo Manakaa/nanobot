@@ -28,6 +28,16 @@ class LLMResponse:
         return len(self.tool_calls) > 0
 
 
+@dataclass
+class ImageGenerationResult:
+    """Normalized image generation result."""
+
+    model: str
+    urls: list[str] = field(default_factory=list)
+    b64_images: list[str] = field(default_factory=list)
+    revised_prompt: str | None = None
+
+
 class LLMProvider(ABC):
     """
     Abstract base class for LLM providers.
@@ -67,4 +77,28 @@ class LLMProvider(ABC):
     @abstractmethod
     def get_default_model(self) -> str:
         """Get the default model for this provider."""
+        pass
+
+    @abstractmethod
+    async def generate_image(
+        self,
+        prompt: str,
+        model: str | None = None,
+        size: str | None = "1024x1024",
+        n: int = 1,
+        output_format: str | None = "png",
+    ) -> ImageGenerationResult:
+        """
+        Generate image(s) for the given prompt.
+
+        Args:
+            prompt: Image prompt.
+            model: Image model identifier.
+            size: Requested image size if supported by provider.
+            n: Number of images.
+            output_format: Preferred output format (e.g. png, jpg).
+
+        Returns:
+            ImageGenerationResult with URLs and/or base64 images.
+        """
         pass
